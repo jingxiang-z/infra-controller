@@ -308,6 +308,21 @@ pub trait CredentialProvider: Send + Sync {
         &'a self,
         endpoint: &'a BmcAddr,
     ) -> BoxFuture<'a, Result<BmcCredentials, HealthError>>;
+
+    /// Fetch after a device rejects the installed credentials, allowing session
+    /// providers to replace the rejected token instead of returning it again.
+    fn fetch_replacement_credentials<'a>(
+        &'a self,
+        endpoint: &'a BmcAddr,
+    ) -> BoxFuture<'a, Result<BmcCredentials, HealthError>> {
+        self.fetch_credentials(endpoint)
+    }
+
+    /// Admission check for sources that lease endpoint membership. Already
+    /// admitted work may finish; a failed discovery cannot extend this lease.
+    fn validate_endpoint(&self) -> Result<(), HealthError> {
+        Ok(())
+    }
 }
 
 #[derive(Clone)]
@@ -613,13 +628,14 @@ impl BmcClient {
     }
 
     pub async fn ensure_credentials(&self) -> Result<(), HealthError> {
+        self.provider.validate_endpoint()?;
         self.init
             .get_or_try_init(|| async {
                 // The cell runs one initializer at a time, so a fan-out that
                 // arrives while the provider is failing queues here, and each
                 // queued caller then observes the recorded failure instead of
                 // driving the provider again.
-                let credentials = self.fetch_credentials().await.map_err(|error| {
+                let credentials = self.fetch_credentials(false).await.map_err(|error| {
                     HealthError::GenericError(format!(
                         "failed to fetch initial BMC credentials: {error}"
                     ))
@@ -629,6 +645,7 @@ impl BmcClient {
                 Ok::<_, HealthError>(())
             })
             .await?;
+        self.provider.validate_endpoint()?;
         Ok(())
     }
 
@@ -658,11 +675,14 @@ impl BmcClient {
             "Authentication failed, refreshing BMC credentials"
         );
 
-        let credentials = self.fetch_credentials().await.map_err(|refresh_error| {
-            HealthError::GenericError(format!(
-                "failed to refresh BMC credentials after auth error {error}: {refresh_error}"
-            ))
-        })?;
+        let credentials = self
+            .fetch_credentials(true)
+            .await
+            .map_err(|refresh_error| {
+                HealthError::GenericError(format!(
+                    "failed to refresh BMC credentials after auth error {error}: {refresh_error}"
+                ))
+            })?;
         // A writer queued on this fair lock also holds back new operations, so
         // an operation that never finishes must not stall the client.
         let _credentials =
@@ -685,14 +705,15 @@ impl BmcClient {
     /// Callers hold whichever lock serialises their path, the init cell or
     /// `refresh_lock`, so the cooldown check and the fetch it admits cannot
     /// interleave with another caller's fetch through this client.
-    async fn fetch_credentials(&self) -> Result<BmcCredentials, HealthError> {
+    async fn fetch_credentials(&self, rejected: bool) -> Result<BmcCredentials, HealthError> {
         self.check_credential_fetch_cooldown()?;
-        let result = match tokio::time::timeout(
-            CREDENTIAL_REFRESH_TIMEOUT,
-            self.provider.fetch_credentials(&self.addr),
-        )
-        .await
-        {
+        self.provider.validate_endpoint()?;
+        let fetch = if rejected {
+            self.provider.fetch_replacement_credentials(&self.addr)
+        } else {
+            self.provider.fetch_credentials(&self.addr)
+        };
+        let result = match tokio::time::timeout(CREDENTIAL_REFRESH_TIMEOUT, fetch).await {
             Ok(result) => result,
             Err(_elapsed) => Err(HealthError::GenericError(format!(
                 "timed out after {}s fetching BMC credentials",

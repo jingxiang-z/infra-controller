@@ -181,6 +181,8 @@ pub struct AttributesConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct EndpointSourcesConfig {
+    /// Generic HTTP endpoint and Redfish session provider.
+    pub http: Configurable<HttpEndpointSourceConfig>,
     /// NICo API endpoint discovery settings.
     #[serde(rename = "nico_api", alias = "carbide_api")]
     pub carbide_api: Configurable<CarbideApiConnectionConfig>,
@@ -210,12 +212,41 @@ pub struct EndpointSourcesConfig {
 impl Default for EndpointSourcesConfig {
     fn default() -> Self {
         Self {
+            http: Configurable::Disabled,
             carbide_api: Configurable::Enabled(CarbideApiConnectionConfig::default()),
             static_credentials_file: None,
             static_bmc_endpoints: Vec::new(),
             static_switch_host_endpoints: Vec::new(),
             cluster: Configurable::Disabled,
         }
+    }
+}
+
+/// HTTP over a Unix socket shared with the provider sidecar. The filesystem
+/// controls access; provider TLS and application authentication are unnecessary.
+/// Every request has a 25-second total deadline including response bodies.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HttpEndpointSourceConfig {
+    /// Absolute Unix socket path in a directory shared with the collector.
+    pub socket: PathBuf,
+    /// Optional additional BMC trust anchors; BMC certificate checks stay enabled.
+    pub bmc_ca: Option<PathBuf>,
+}
+
+impl HttpEndpointSourceConfig {
+    pub(crate) fn validate(&self) -> Result<(), String> {
+        if !self.socket.is_absolute() {
+            return Err("endpoint_sources.http.socket must be an absolute Unix socket path".into());
+        }
+        if self
+            .bmc_ca
+            .as_ref()
+            .is_some_and(|path| path.as_os_str().is_empty())
+        {
+            return Err("endpoint_sources.http.bmc_ca must not be empty".into());
+        }
+        Ok(())
     }
 }
 
@@ -439,41 +470,46 @@ impl StaticBmcEndpoint {
             ));
         }
 
-        if self.labels.len() > 32 {
-            return Err(format!(
-                "{config_path}[{index}].labels supports at most 32 labels"
-            ));
-        }
-
-        for (name, value) in &self.labels {
-            let mut chars = name.chars();
-            let valid_start = chars
-                .next()
-                .is_some_and(|ch| ch.is_ascii_alphabetic() || ch == '_');
-            let valid_rest = chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_');
-            if !valid_start || !valid_rest {
-                return Err(format!(
-                    "{config_path}[{index}].labels key {name:?} must match [a-zA-Z_][a-zA-Z0-9_]*"
-                ));
-            }
-            if RESERVED_ENDPOINT_LABELS.contains(&name.as_str()) {
-                return Err(format!(
-                    "{config_path}[{index}].labels key {name:?} is reserved"
-                ));
-            }
-            if value.len() > 1024 {
-                return Err(format!(
-                    "{config_path}[{index}].labels value for {name:?} exceeds 1024 bytes"
-                ));
-            }
-        }
+        validate_endpoint_labels(&self.labels, &format!("{config_path}[{index}].labels"))?;
 
         Ok(())
     }
 }
 
+pub(crate) fn validate_endpoint_labels(
+    labels: &BTreeMap<String, String>,
+    context: &str,
+) -> Result<(), String> {
+    if labels.len() > 32 {
+        return Err(format!("{context} supports at most 32 labels"));
+    }
+
+    for (name, value) in labels {
+        let mut chars = name.chars();
+        let valid_start = chars
+            .next()
+            .is_some_and(|ch| ch.is_ascii_alphabetic() || ch == '_');
+        let valid_rest = chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_');
+        if !valid_start || !valid_rest {
+            return Err(format!(
+                "{context} key {name:?} must match [a-zA-Z_][a-zA-Z0-9_]*"
+            ));
+        }
+        if RESERVED_ENDPOINT_LABELS.contains(&name.as_str()) {
+            return Err(format!("{context} key {name:?} is reserved"));
+        }
+        if value.len() > 1024 {
+            return Err(format!("{context} value for {name:?} exceeds 1024 bytes"));
+        }
+    }
+    Ok(())
+}
+
 impl EndpointSourcesConfig {
     fn validate(&self) -> Result<(), String> {
+        if let Configurable::Enabled(http) = &self.http {
+            http.validate()?;
+        }
         const BMC_ENDPOINTS_PATH: &str = "endpoint_sources.static_bmc_endpoints";
         const SWITCH_HOST_ENDPOINTS_PATH: &str = "endpoint_sources.static_switch_host_endpoints";
 

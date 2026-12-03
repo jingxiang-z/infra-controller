@@ -262,6 +262,18 @@ async fn build_endpoint_wiring(
         sources.push(Arc::new(cluster_source));
     }
 
+    if let Configurable::Enabled(ref source_cfg) = config.endpoint_sources.http {
+        let source = crate::endpoint::HttpEndpointSource::new(
+            source_cfg,
+            config.bmc_proxy_url.clone(),
+            config.cache_size,
+            config.bmc_request_concurrency,
+            bmc_instrumentation,
+        )
+        .await?;
+        sources.push(Arc::new(source));
+    }
+
     let composite_source = CompositeEndpointSource::new(sources);
 
     if composite_source.is_empty() {

@@ -9,6 +9,34 @@ enables tracing and Prometheus output, and disables NICo API discovery and all
 health-report sinks. No NICo API server, database, or Kubernetes cluster is
 needed for this workflow.
 
+## HTTP endpoint provider
+
+To discover Redfish BMCs without NICo Core, point health at the collector's Unix socket. It reads `GET /v1/endpoints` and obtains shared Redfish tokens from `POST /v1/endpoints/{id}/token`. Enable serving in the collector with `run --server-mode unix --server-socket /run/fleetint/endpoints.sock`.
+
+```toml
+endpoint_discovery_interval = "30s"
+
+[endpoint_sources.nico_api]
+enabled = false
+
+[endpoint_sources.http]
+socket = "/run/fleetint/endpoints.sock"
+bmc_ca = "/run/secrets/bmc/ca.pem" # Optional additional BMC trust anchors.
+```
+
+The socket has mode `0660`; run both processes with the required group access. Provider requests use only the socket. BMC HTTPS certificates are verified; supply the BMC CA to health when it is not in the system trust store. Configure metrics/log collectors and OTLP sinks as usual. This source covers compute, NVSwitch BMCs, power shelves and untyped Redfish BMCs; switch host/NVOS authentication and NMX-C enrichment are outside this contract.
+
+Discovery is a complete snapshot, including an empty population. Failed responses preserve clients without renewing their local 120-second endpoint deadline. Removal, address, label or component-kind changes retire old clients. The provider also expires stale snapshots internally. Already admitted operations may finish.
+
+Token requests send `{}` and receive `{"type":"session","token":"..."}`. After a BMC `401`, health sends `{"rejected_token":"<token it used>"}` to share one replacement. Tokens have no expiry or periodic renewal; the existing BMC authentication cooldown and write retry rules still apply. Provider requests have a 25-second total timeout and five-second connect timeout. Tokens and response bodies are excluded from provider errors.
+
+The collector owns the [API contract](https://github.com/dsx-ai-factory/fleet-intelligence-oob-collector/blob/main/crates/endpoint-provider/openapi.yaml). For a local HTTPS fixture test using both real implementations:
+
+```bash
+OOB_ENDPOINT_PROVIDER_BIN=/absolute/path/to/bmc-collector \
+  cargo test -p carbide-health --lib collector_interoperability_over_unix_socket -- --ignored
+```
+
 ## Static endpoint credentials
 
 Static endpoints require one shared JSON credentials file for both
