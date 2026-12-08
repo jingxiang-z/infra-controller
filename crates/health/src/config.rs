@@ -224,8 +224,8 @@ impl Default for EndpointSourcesConfig {
 
 /// Local or TLS-protected HTTP endpoint discovery and shared BMC sessions.
 /// Provider TLS is independent of BMC trust. Requests have a 25-second deadline.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct HttpEndpointSourceConfig {
     /// Absolute Unix socket path; mutually exclusive with `url`.
     pub socket: Option<PathBuf>,
@@ -237,11 +237,24 @@ pub struct HttpEndpointSourceConfig {
     pub client_cert: Option<PathBuf>,
     /// PEM provider client private key; paired with `client_cert`, HTTPS only.
     pub client_key: Option<PathBuf>,
-    /// Skip BMC certificate verification for self-signed devices. Defaults to false.
-    #[serde(default)]
+    /// Skip BMC certificate verification. Defaults to true; set false to verify.
     pub bmc_insecure_tls: bool,
     /// Optional additional BMC trust anchors.
     pub bmc_ca: Option<PathBuf>,
+}
+
+impl Default for HttpEndpointSourceConfig {
+    fn default() -> Self {
+        Self {
+            socket: None,
+            url: None,
+            root_ca: None,
+            client_cert: None,
+            client_key: None,
+            bmc_insecure_tls: true,
+            bmc_ca: None,
+        }
+    }
 }
 
 impl HttpEndpointSourceConfig {

@@ -21,11 +21,11 @@ enabled = false
 
 [endpoint_sources.http]
 socket = "/run/fleetint/endpoints.sock"
-bmc_ca = "/run/secrets/bmc/ca.pem" # Required for a CA not trusted by the system.
-bmc_insecure_tls = false # Explicitly set true to skip BMC certificate verification.
+bmc_insecure_tls = true # Default; set false to verify BMC certificates.
+# bmc_ca = "/run/secrets/bmc/ca.pem" # Additional trust anchors when verification is enabled.
 ```
 
-The socket has mode `0660`; run both processes with the required group access. Provider requests bypass proxies and never follow redirects. BMC HTTPS certificates are verified by default. Unlike the other BMC endpoint sources, this source requires a trusted certificate: supply `bmc_ca` when the BMC CA is not in the system trust store, or explicitly set `bmc_insecure_tls = true` for self-signed devices. Configure metrics/log collectors and OTLP sinks as usual. This source covers compute, NVSwitch BMCs, power shelves and untyped Redfish BMCs; switch host/NVOS authentication and NMX-C enrichment are outside this contract.
+The socket has mode `0660`; run both processes with the required group access. Provider requests bypass proxies and never follow redirects. BMC certificate verification is skipped by default, matching the other BMC sources. Set `bmc_insecure_tls = false` to verify BMC certificates, and supply `bmc_ca` when their CA is not in the system trust store. Configure metrics/log collectors and OTLP sinks as usual. This source covers compute, NVSwitch BMCs, power shelves and untyped Redfish BMCs; switch host/NVOS authentication and NMX-C enrichment are outside this contract.
 
 For TCP, replace `socket` with a provider origin. A loopback URL such as `http://127.0.0.1:9412` supports plain HTTP. Other addresses require HTTPS. HTTP URLs must use literal loopback IPs; hostnames such as `localhost` require HTTPS. URLs cannot contain credentials, paths beyond `/`, query parameters or fragments.
 
@@ -36,7 +36,7 @@ root_ca = "/run/secrets/endpoints/server-ca.pem"
 client_cert = "/run/secrets/endpoints/client.crt"
 client_key = "/run/secrets/endpoints/client.key"
 bmc_ca = "/run/secrets/bmc/ca.pem"
-bmc_insecure_tls = false
+bmc_insecure_tls = true
 ```
 
 `root_ca` adds trust for the provider server; omit it when the server CA is already trusted by the system. Configure `client_cert` and `client_key` together for mTLS, which the collector requires off loopback. Provider TLS fields are rejected for Unix sockets and plain HTTP. All provider TLS files are loaded at startup; restart health after rotation. These settings do not inherit NICo API or SPIFFE paths. BMC trust is separate: `bmc_ca` and `bmc_insecure_tls` never change verification of the provider server.

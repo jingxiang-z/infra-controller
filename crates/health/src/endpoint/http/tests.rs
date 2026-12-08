@@ -174,6 +174,19 @@ fn transport_configuration_requires_an_absolute_socket_path() {
 }
 
 #[test]
+fn bmc_tls_defaults_to_skipping_verification_and_supports_explicit_verification() {
+    let omitted: HttpEndpointSourceConfig =
+        serde_json::from_value(json!({"socket":"/tmp/health.sock"})).unwrap();
+    assert!(omitted.bmc_insecure_tls);
+    assert!(HttpEndpointSourceConfig::default().bmc_insecure_tls);
+    let verified: HttpEndpointSourceConfig =
+        serde_json::from_value(json!({"socket":"/tmp/health.sock","bmc_insecure_tls":false}))
+            .unwrap();
+    assert!(!verified.bmc_insecure_tls);
+    assert!(verified.validate().is_ok());
+}
+
+#[test]
 fn provider_urls_and_tls_options_are_validated_independently_of_bmc_trust() {
     for url in [
         "http://127.0.0.1:9412",
@@ -273,7 +286,7 @@ async fn lease_duration_covers_the_default_discovery_interval() {
         socket: Some("/tmp/health-test.sock".into()),
         ..Default::default()
     };
-    assert!(!config.bmc_insecure_tls);
+    assert!(config.bmc_insecure_tls);
     let interval = crate::config::Config::default().endpoint_discovery_interval;
     let source = HttpEndpointSource::new(
         &config,
@@ -425,6 +438,7 @@ async fn collector_interoperability(transport: &str) {
         .kill_on_drop(true)
         .args(["run", "--config", "config.toml"]);
     let mut config = HttpEndpointSourceConfig {
+        bmc_insecure_tls: false,
         bmc_ca: Some(directory.path().join("ca.pem")),
         ..Default::default()
     };
@@ -462,7 +476,6 @@ async fn collector_interoperability(transport: &str) {
     }
     command
         .args([
-            "--insecure-tls",
             "--backend-url",
             &format!("http://{}", backend.local_addr().unwrap()),
         ])
