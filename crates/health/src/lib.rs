@@ -265,6 +265,7 @@ async fn build_endpoint_wiring(
     if let Configurable::Enabled(ref source_cfg) = config.endpoint_sources.http {
         let source = crate::endpoint::HttpEndpointSource::new(
             source_cfg,
+            config.endpoint_discovery_interval,
             config.bmc_proxy_url.clone(),
             config.cache_size,
             config.bmc_request_concurrency,

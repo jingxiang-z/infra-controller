@@ -28,7 +28,6 @@ use crate::bmc::{BmcClient, BmcInstrumentation, bmc_latency_endpoint_labels};
 use crate::config::HttpEndpointSourceConfig;
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(25);
-const ENDPOINT_TTL: Duration = Duration::from_secs(120);
 
 fn error(message: &str) -> HealthError {
     HealthError::GenericError(format!("HTTP endpoint provider: {message}"))
@@ -36,7 +35,7 @@ fn error(message: &str) -> HealthError {
 
 #[derive(Deserialize)]
 struct Snapshot {
-    endpoints: Vec<EndpointRecord>,
+    endpoints: Vec<serde_json::Value>,
 }
 
 #[derive(Clone, Deserialize, PartialEq, Eq)]
@@ -56,6 +55,7 @@ enum EndpointKind {
     Compute,
     Nvswitch,
     PowerShelf,
+    #[serde(other)]
     Unknown,
 }
 
@@ -108,11 +108,13 @@ pub(crate) struct HttpEndpointSource {
     concurrency: NonZeroUsize,
     instrumentation: BmcInstrumentation,
     endpoints: Mutex<HashMap<String, CachedEndpoint>>,
+    endpoint_ttl: Duration,
 }
 
 impl HttpEndpointSource {
     pub(crate) async fn new(
         config: &HttpEndpointSourceConfig,
+        discovery_interval: Duration,
         proxy: Option<Url>,
         cache_size: usize,
         concurrency: NonZeroUsize,
@@ -128,6 +130,7 @@ impl HttpEndpointSource {
             .map_err(|_| error("cannot build Unix socket client"))?;
         let mut bmc = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
+            .danger_accept_invalid_certs(config.bmc_insecure_tls)
             .connect_timeout(Duration::from_secs(5))
             .timeout(REQUEST_TIMEOUT);
         if let Some(path) = &config.bmc_ca {
@@ -153,6 +156,7 @@ impl HttpEndpointSource {
             concurrency,
             instrumentation,
             endpoints: Mutex::new(HashMap::new()),
+            endpoint_ttl: discovery_interval.saturating_mul(4),
         })
     }
 
@@ -171,16 +175,22 @@ impl HttpEndpointSource {
             .await
             .map_err(|_| error("discovery request failed"))?;
         let snapshot: Snapshot = read_json(response).await?;
-        let deadline = Instant::now() + ENDPOINT_TTL;
+        let deadline = Instant::now() + self.endpoint_ttl;
         let mut ids = HashSet::new();
         let mut macs = HashSet::new();
         let mut addresses = HashSet::new();
         let mut next = HashMap::new();
-        for record in snapshot.endpoints {
-            crate::config::validate_endpoint_labels(&record.labels, "endpoint labels")
-                .map_err(|_| error("invalid endpoint labels"))?;
-            let mac: MacAddress = record.mac.parse().map_err(|_| error("invalid BMC MAC"))?;
-            if record.id.is_empty()
+        for value in snapshot.endpoints {
+            let Ok(record) = serde_json::from_value::<EndpointRecord>(value) else {
+                tracing::warn!("skipping malformed HTTP endpoint record");
+                continue;
+            };
+            let Ok(mac) = record.mac.parse::<MacAddress>() else {
+                tracing::warn!("skipping HTTP endpoint with invalid BMC MAC");
+                continue;
+            };
+            if crate::config::validate_endpoint_labels(&record.labels, "endpoint labels").is_err()
+                || record.id.is_empty()
                 || record.id.len() > 128
                 || !record
                     .id
@@ -188,12 +198,16 @@ impl HttpEndpointSource {
                     .all(|c| c.is_ascii_alphanumeric() || b"-_.:".contains(&c))
                 || record.port == 0
                 || record.ip.is_unspecified()
-                || !ids.insert(record.id.clone())
-                || !macs.insert(mac)
-                || !addresses.insert((record.ip, record.port))
+                || ids.contains(&record.id)
+                || macs.contains(&mac)
+                || addresses.contains(&(record.ip, record.port))
             {
-                return Err(error("invalid or duplicate endpoint"));
+                tracing::warn!("skipping invalid or duplicate HTTP endpoint record");
+                continue;
             }
+            ids.insert(record.id.clone());
+            macs.insert(mac);
+            addresses.insert((record.ip, record.port));
             let (endpoint, lease) =
                 if let Some(old) = cached.get(&record.id).filter(|old| old.record == record) {
                     (old.endpoint.clone(), old.lease.clone())
@@ -244,7 +258,7 @@ impl HttpEndpointSource {
                 },
             );
         }
-        // No leases change until the whole response has passed validation.
+        // Commit the valid records together after reading the complete response.
         for (id, old) in cached.iter() {
             if !next
                 .get(id)

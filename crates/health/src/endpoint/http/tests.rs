@@ -74,6 +74,7 @@ async fn fixture() -> (
         concurrency: NonZeroUsize::MIN,
         instrumentation: BmcInstrumentation::new(carbide_instrument::Instrumentation::noop(), None),
         endpoints: Mutex::new(HashMap::new()),
+        endpoint_ttl: Duration::from_secs(120),
     };
     (source, state, server)
 }
@@ -124,18 +125,13 @@ async fn bad_snapshots_preserve_previous_lease_without_extending_it() {
     let endpoints = source.fetch_bmc_hosts().await.unwrap();
     let before = *source.endpoints.lock().await[MAC].lease.lock().unwrap();
     let valid = state.snapshot.lock().unwrap().clone();
-    let cases = [
-        json!({"endpoints":[valid["endpoints"][0].clone(), valid["endpoints"][0].clone()]}),
-        json!({"endpoints":[{"id":"broken"}]}),
-    ];
-    for snapshot in cases {
-        *state.snapshot.lock().unwrap() = snapshot;
-        assert!(source.fetch_bmc_hosts().await.is_err());
-        assert_eq!(
-            *source.endpoints.lock().await[MAC].lease.lock().unwrap(),
-            before
-        );
-    }
+    *state.snapshot.lock().unwrap() = json!({"unexpected": []});
+    assert!(source.fetch_bmc_hosts().await.is_err());
+    assert_eq!(
+        *source.endpoints.lock().await[MAC].lease.lock().unwrap(),
+        before
+    );
+    *state.snapshot.lock().unwrap() = valid;
     state.fail.store(1, Ordering::SeqCst);
     assert!(source.fetch_bmc_hosts().await.is_err());
     *source.endpoints.lock().await[MAC].lease.lock().unwrap() = Instant::now();
@@ -165,12 +161,66 @@ fn transport_configuration_requires_an_absolute_socket_path() {
     let mut config = HttpEndpointSourceConfig {
         socket: "/run/fleetint/endpoints.sock".into(),
         bmc_ca: None,
+        bmc_insecure_tls: false,
     };
     assert!(config.validate().is_ok());
     for path in ["", "relative.sock"] {
         config.socket = path.into();
         assert!(config.validate().is_err());
     }
+}
+
+#[tokio::test]
+async fn invalid_records_do_not_hide_healthy_endpoints_and_future_kinds_are_accepted() {
+    let (source, state, server) = fixture().await;
+    let original = state.snapshot.lock().unwrap()["endpoints"][0].clone();
+    let mut invalid_label = original.clone();
+    invalid_label["labels"] = json!({"rack-id": "bad"});
+    let mut invalid_mac = original.clone();
+    invalid_mac["mac"] = json!("bad");
+    let mut invalid_port = original.clone();
+    invalid_port["port"] = json!(0);
+    let mut invalid_id = original.clone();
+    invalid_id["id"] = json!("../bad");
+    let mut duplicate_address = original.clone();
+    duplicate_address["id"] = json!("other");
+    duplicate_address["mac"] = json!("00:11:22:33:44:66");
+    *state.snapshot.lock().unwrap() = json!({"endpoints": [
+        invalid_label, invalid_mac, invalid_port, invalid_id, {"id":"malformed"},
+        original.clone(), original, duplicate_address
+    ]});
+    let endpoints = source.fetch_bmc_hosts().await.unwrap();
+    assert_eq!(endpoints.len(), 1);
+    assert!(endpoints[0].bmc.ensure_credentials().await.is_ok());
+    let mut future = state.snapshot.lock().unwrap()["endpoints"][5].clone();
+    future["kind"] = json!("future_device");
+    *state.snapshot.lock().unwrap() = json!({"endpoints": [future]});
+    let endpoints = source.fetch_bmc_hosts().await.unwrap();
+    assert_eq!(endpoints.len(), 1);
+    assert!(endpoints[0].metadata.is_none());
+    server.abort();
+}
+
+#[tokio::test]
+async fn lease_duration_covers_the_default_discovery_interval() {
+    let config = HttpEndpointSourceConfig {
+        socket: "/tmp/health-test.sock".into(),
+        ..Default::default()
+    };
+    assert!(!config.bmc_insecure_tls);
+    let interval = crate::config::Config::default().endpoint_discovery_interval;
+    let source = HttpEndpointSource::new(
+        &config,
+        interval,
+        None,
+        10,
+        NonZeroUsize::MIN,
+        BmcInstrumentation::new(carbide_instrument::Instrumentation::noop(), None),
+    )
+    .await
+    .unwrap();
+    assert_eq!(source.endpoint_ttl, interval * 4);
+    assert_eq!(source.endpoint_ttl, Duration::from_secs(1200));
 }
 
 /// Run with OOB_ENDPOINT_PROVIDER_BIN pointing to the collector's bmc-collector
@@ -217,7 +267,15 @@ async fn collector_interoperability_over_unix_socket() {
     let rejected = reject.clone();
     let hardware = Router::new()
         .route("/redfish/v1/", get(|| async { Json(json!({"SessionService":{"@odata.id":"/redfish/v1/SessionService"}})) }))
-        .route("/redfish/v1/SessionService", get(|| async { Json(json!({"SessionTimeout":180,"Sessions":{"@odata.id":"/redfish/v1/SessionService/Sessions"}})) }))
+        .route("/redfish/v1/SessionService", get({ let rejected = rejected.clone(); move |headers: axum::http::HeaderMap| {
+            let rejected = rejected.clone();
+            async move {
+                if rejected.load(Ordering::SeqCst) == 1 && headers.get("X-Auth-Token").and_then(|h| h.to_str().ok()) == Some("token-1") {
+                    return Err(StatusCode::UNAUTHORIZED);
+                }
+                Ok(Json(json!({"SessionTimeout":180,"Sessions":{"@odata.id":"/redfish/v1/SessionService/Sessions"}})))
+            }
+        }}))
         .route("/redfish/v1/SessionService/Sessions", post(move |Json(body): Json<Value>| {
             let count = create_count.clone();
             async move {
@@ -231,7 +289,9 @@ async fn collector_interoperability_over_unix_socket() {
         .route("/redfish/v1/Systems/1", get(move |headers: axum::http::HeaderMap| {
             let rejected = rejected.clone();
             async move {
-                if headers.get("X-Auth-Token").and_then(|h| h.to_str().ok()) == Some("token-1") && rejected.load(Ordering::SeqCst) != 0 {
+                let failure = rejected.load(Ordering::SeqCst);
+                if failure == 2 { return Err(StatusCode::FORBIDDEN); }
+                if headers.get("X-Auth-Token").and_then(|h| h.to_str().ok()) == Some("token-1") && failure == 1 {
                     return Err(StatusCode::UNAUTHORIZED);
                 }
                 assert!(headers.contains_key("X-Auth-Token"));
@@ -290,6 +350,7 @@ async fn collector_interoperability_over_unix_socket() {
     let config = HttpEndpointSourceConfig {
         socket,
         bmc_ca: Some(directory.path().join("ca.pem")),
+        bmc_insecure_tls: false,
     };
     let mut health = crate::config::Config::default();
     health.endpoint_sources.carbide_api = crate::config::Configurable::Disabled;
@@ -328,6 +389,28 @@ async fn collector_interoperability_over_unix_socket() {
     }
     let id = ODataId::from("/redfish/v1/Systems/1".to_string());
     endpoints[0].bmc.get::<Entity>(&id).await.unwrap();
+    assert_eq!(creates.load(Ordering::SeqCst), 1);
+    reject.store(2, Ordering::SeqCst);
+    assert!(endpoints[0].bmc.get::<Entity>(&id).await.is_err());
+    assert_eq!(
+        creates.load(Ordering::SeqCst),
+        1,
+        "403 preserves the shared session"
+    );
+    reject.store(0, Ordering::SeqCst);
+    endpoints[0].bmc.get::<Entity>(&id).await.unwrap();
+    // The opt-in accepts self-signed BMCs without importing a CA.
+    let mut insecure = health.clone();
+    if let crate::config::Configurable::Enabled(ref mut source) = insecure.endpoint_sources.http {
+        source.bmc_ca = None;
+        source.bmc_insecure_tls = true;
+    }
+    let insecure_wiring =
+        crate::build_endpoint_wiring(&insecure, None, carbide_instrument::Instrumentation::noop())
+            .await
+            .unwrap();
+    let insecure_endpoints = insecure_wiring.source.fetch_bmc_hosts().await.unwrap();
+    insecure_endpoints[0].bmc.get::<Entity>(&id).await.unwrap();
     assert_eq!(creates.load(Ordering::SeqCst), 1);
     reject.store(1, Ordering::SeqCst);
     endpoints[0].bmc.get::<Entity>(&id).await.unwrap();

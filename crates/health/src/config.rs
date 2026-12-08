@@ -230,7 +230,10 @@ impl Default for EndpointSourcesConfig {
 pub struct HttpEndpointSourceConfig {
     /// Absolute Unix socket path in a directory shared with the collector.
     pub socket: PathBuf,
-    /// Optional additional BMC trust anchors; BMC certificate checks stay enabled.
+    /// Skip BMC certificate verification for self-signed devices. Defaults to false.
+    #[serde(default)]
+    pub bmc_insecure_tls: bool,
+    /// Optional additional BMC trust anchors.
     pub bmc_ca: Option<PathBuf>,
 }
 

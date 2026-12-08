@@ -21,14 +21,15 @@ enabled = false
 
 [endpoint_sources.http]
 socket = "/run/fleetint/endpoints.sock"
-bmc_ca = "/run/secrets/bmc/ca.pem" # Optional additional BMC trust anchors.
+bmc_ca = "/run/secrets/bmc/ca.pem" # Required for a CA not trusted by the system.
+bmc_insecure_tls = false # Explicitly set true to skip BMC certificate verification.
 ```
 
-The socket has mode `0660`; run both processes with the required group access. Provider requests use only the socket. BMC HTTPS certificates are verified; supply the BMC CA to health when it is not in the system trust store. Configure metrics/log collectors and OTLP sinks as usual. This source covers compute, NVSwitch BMCs, power shelves and untyped Redfish BMCs; switch host/NVOS authentication and NMX-C enrichment are outside this contract.
+The socket has mode `0660`; run both processes with the required group access. Provider requests use only the socket. BMC HTTPS certificates are verified by default. Unlike the other BMC endpoint sources, this source requires a trusted certificate: supply `bmc_ca` when the BMC CA is not in the system trust store, or explicitly set `bmc_insecure_tls = true` for self-signed devices. Configure metrics/log collectors and OTLP sinks as usual. This source covers compute, NVSwitch BMCs, power shelves and untyped Redfish BMCs; switch host/NVOS authentication and NMX-C enrichment are outside this contract.
 
-Discovery is a complete snapshot, including an empty population. Failed responses preserve clients without renewing their local 120-second endpoint deadline. Removal, address, label or component-kind changes retire old clients. The provider also expires stale snapshots internally. Already admitted operations may finish.
+Discovery is a complete snapshot, including an empty population. Failed responses preserve clients without renewing their local deadline, which is four discovery intervals (20 minutes with the default five-minute interval). Invalid or duplicate records are skipped with a warning; healthy records in the same snapshot remain usable. Unrecognized kinds are treated as untyped Redfish BMCs. Removal, address, label or component-kind changes retire old clients. The provider also expires stale snapshots internally. Already admitted operations may finish.
 
-Token requests send `{}` and receive `{"type":"session","token":"..."}`. After a BMC `401`, health sends `{"rejected_token":"<token it used>"}` to share one replacement. Tokens have no expiry or periodic renewal; the existing BMC authentication cooldown and write retry rules still apply. Provider requests have a 25-second total timeout and five-second connect timeout. Tokens and response bodies are excluded from provider errors.
+Token requests send `{}` and receive `{"type":"session","token":"..."}`. A BMC `403` retries with the current shared token. After a BMC `401`, health sends `{"rejected_token":"<token it used>"}` to share one replacement. Tokens have no expiry or periodic renewal; the existing BMC authentication cooldown and write retry rules still apply. Provider requests have a 25-second total timeout and five-second connect timeout. Tokens and response bodies are excluded from provider errors.
 
 The collector owns the [API contract](https://github.com/dsx-ai-factory/fleet-intelligence-oob-collector/blob/main/crates/endpoint-provider/openapi.yaml). For a local HTTPS fixture test using both real implementations:
 

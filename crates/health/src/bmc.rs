@@ -676,7 +676,7 @@ impl BmcClient {
         );
 
         let credentials = self
-            .fetch_credentials(true)
+            .fetch_credentials(is_credential_rejection(error))
             .await
             .map_err(|refresh_error| {
                 HealthError::GenericError(format!(
