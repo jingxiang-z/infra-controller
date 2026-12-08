@@ -123,11 +123,41 @@ impl HttpEndpointSource {
         config
             .validate()
             .map_err(|_| error("invalid transport configuration"))?;
-        let http = http_builder()
-            .unix_socket(config.socket.as_path())
-            .no_proxy()
+        let mut http = http_builder().no_proxy();
+        if let Some(socket) = &config.socket {
+            http = http.unix_socket(socket.as_path());
+        }
+        if let Some(path) = &config.root_ca {
+            let ca = tokio::fs::read(path)
+                .await
+                .map_err(|_| error("cannot read provider CA"))?;
+            let certificates = reqwest::Certificate::from_pem_bundle(&ca)
+                .map_err(|_| error("invalid provider CA"))?;
+            if certificates.is_empty() {
+                return Err(error("empty provider CA bundle"));
+            }
+            for certificate in certificates {
+                http = http.add_root_certificate(certificate);
+            }
+        }
+        if let (Some(cert), Some(key)) = (&config.client_cert, &config.client_key) {
+            let mut pem = tokio::fs::read(cert)
+                .await
+                .map_err(|_| error("cannot read provider client certificate"))?;
+            pem.push(b'\n');
+            pem.extend(
+                tokio::fs::read(key)
+                    .await
+                    .map_err(|_| error("cannot read provider client key"))?,
+            );
+            http = http.identity(
+                reqwest::Identity::from_pem(&pem)
+                    .map_err(|_| error("invalid provider client identity"))?,
+            );
+        }
+        let http = http
             .build()
-            .map_err(|_| error("cannot build Unix socket client"))?;
+            .map_err(|_| error("cannot build provider client"))?;
         let mut bmc = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .danger_accept_invalid_certs(config.bmc_insecure_tls)
@@ -145,8 +175,11 @@ impl HttpEndpointSource {
         }
         Ok(Self {
             http,
-            // The HTTP authority is only framing; all requests use the Unix socket.
-            origin: Url::parse("http://localhost/").expect("constant HTTP origin"),
+            // For Unix sockets the authority provides HTTP framing only.
+            origin: config
+                .url
+                .clone()
+                .unwrap_or_else(|| Url::parse("http://localhost/").expect("constant HTTP origin")),
             bmc_http: BmcHttpClient::with_client(
                 bmc.build()
                     .map_err(|_| error("cannot build BMC TLS client"))?,

@@ -222,14 +222,21 @@ impl Default for EndpointSourcesConfig {
     }
 }
 
-/// HTTP over a Unix socket shared with the provider sidecar. The filesystem
-/// controls access; provider TLS and application authentication are unnecessary.
-/// Every request has a 25-second total deadline including response bodies.
+/// Local or TLS-protected HTTP endpoint discovery and shared BMC sessions.
+/// Provider TLS is independent of BMC trust. Requests have a 25-second deadline.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HttpEndpointSourceConfig {
-    /// Absolute Unix socket path in a directory shared with the collector.
-    pub socket: PathBuf,
+    /// Absolute Unix socket path; mutually exclusive with `url`.
+    pub socket: Option<PathBuf>,
+    /// Provider HTTP(S) origin. Plain HTTP requires a literal loopback IP.
+    pub url: Option<Url>,
+    /// Additional provider server CA bundle; loaded at startup, HTTPS only.
+    pub root_ca: Option<PathBuf>,
+    /// PEM provider client certificate chain; paired with `client_key`, HTTPS only.
+    pub client_cert: Option<PathBuf>,
+    /// PEM provider client private key; paired with `client_cert`, HTTPS only.
+    pub client_key: Option<PathBuf>,
     /// Skip BMC certificate verification for self-signed devices. Defaults to false.
     #[serde(default)]
     pub bmc_insecure_tls: bool,
@@ -239,15 +246,61 @@ pub struct HttpEndpointSourceConfig {
 
 impl HttpEndpointSourceConfig {
     pub(crate) fn validate(&self) -> Result<(), String> {
-        if !self.socket.is_absolute() {
-            return Err("endpoint_sources.http.socket must be an absolute Unix socket path".into());
+        let provider_tls =
+            self.root_ca.is_some() || self.client_cert.is_some() || self.client_key.is_some();
+        match (&self.socket, &self.url) {
+            (Some(socket), None) => {
+                if !socket.is_absolute() {
+                    return Err(
+                        "endpoint_sources.http.socket must be an absolute Unix socket path".into(),
+                    );
+                }
+                if provider_tls {
+                    return Err("provider TLS options require an HTTPS url".into());
+                }
+            }
+            (None, Some(url)) => {
+                if !matches!(url.scheme(), "http" | "https")
+                    || url.host().is_none()
+                    || !url.username().is_empty()
+                    || url.password().is_some()
+                    || url.query().is_some()
+                    || url.fragment().is_some()
+                    || url.path() != "/"
+                {
+                    return Err("endpoint_sources.http.url must be an HTTP(S) origin without credentials, path, query or fragment".into());
+                }
+                if url.scheme() == "http" {
+                    let loopback = match url.host() {
+                        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+                        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+                        _ => false,
+                    };
+                    if !loopback {
+                        return Err("plain HTTP provider URLs require a literal loopback IP".into());
+                    }
+                    if provider_tls {
+                        return Err("provider TLS options require an HTTPS url".into());
+                    }
+                }
+            }
+            _ => return Err("endpoint_sources.http requires exactly one of socket or url".into()),
         }
-        if self
-            .bmc_ca
-            .as_ref()
-            .is_some_and(|path| path.as_os_str().is_empty())
-        {
-            return Err("endpoint_sources.http.bmc_ca must not be empty".into());
+        if self.client_cert.is_some() != self.client_key.is_some() {
+            return Err("provider client_cert and client_key must be configured together".into());
+        }
+        for (name, path) in [
+            ("root_ca", &self.root_ca),
+            ("client_cert", &self.client_cert),
+            ("client_key", &self.client_key),
+            ("bmc_ca", &self.bmc_ca),
+        ] {
+            if path
+                .as_ref()
+                .is_some_and(|path| path.as_os_str().is_empty())
+            {
+                return Err(format!("endpoint_sources.http.{name} must not be empty"));
+            }
         }
         Ok(())
     }

@@ -11,7 +11,7 @@ needed for this workflow.
 
 ## HTTP endpoint provider
 
-To discover Redfish BMCs without NICo Core, point health at the collector's Unix socket. It reads `GET /v1/endpoints` and obtains shared Redfish tokens from `POST /v1/endpoints/{id}/token`. Enable serving in the collector with `run --server-mode unix --server-socket /run/fleetint/endpoints.sock`.
+To discover Redfish BMCs without NICo Core, configure health with exactly one of `socket` or `url`. It reads `GET /v1/endpoints` and obtains shared Redfish tokens from `POST /v1/endpoints/{id}/token`. Enable serving in the collector with `run --server-mode unix --server-socket /run/fleetint/endpoints.sock`.
 
 ```toml
 endpoint_discovery_interval = "30s"
@@ -25,7 +25,21 @@ bmc_ca = "/run/secrets/bmc/ca.pem" # Required for a CA not trusted by the system
 bmc_insecure_tls = false # Explicitly set true to skip BMC certificate verification.
 ```
 
-The socket has mode `0660`; run both processes with the required group access. Provider requests use only the socket. BMC HTTPS certificates are verified by default. Unlike the other BMC endpoint sources, this source requires a trusted certificate: supply `bmc_ca` when the BMC CA is not in the system trust store, or explicitly set `bmc_insecure_tls = true` for self-signed devices. Configure metrics/log collectors and OTLP sinks as usual. This source covers compute, NVSwitch BMCs, power shelves and untyped Redfish BMCs; switch host/NVOS authentication and NMX-C enrichment are outside this contract.
+The socket has mode `0660`; run both processes with the required group access. Provider requests bypass proxies and never follow redirects. BMC HTTPS certificates are verified by default. Unlike the other BMC endpoint sources, this source requires a trusted certificate: supply `bmc_ca` when the BMC CA is not in the system trust store, or explicitly set `bmc_insecure_tls = true` for self-signed devices. Configure metrics/log collectors and OTLP sinks as usual. This source covers compute, NVSwitch BMCs, power shelves and untyped Redfish BMCs; switch host/NVOS authentication and NMX-C enrichment are outside this contract.
+
+For TCP, replace `socket` with a provider origin. A loopback URL such as `http://127.0.0.1:9412` supports plain HTTP. Other addresses require HTTPS. HTTP URLs must use literal loopback IPs; hostnames such as `localhost` require HTTPS. URLs cannot contain credentials, paths beyond `/`, query parameters or fragments.
+
+```toml
+[endpoint_sources.http]
+url = "https://provider.example.com:9412"
+root_ca = "/run/secrets/endpoints/server-ca.pem"
+client_cert = "/run/secrets/endpoints/client.crt"
+client_key = "/run/secrets/endpoints/client.key"
+bmc_ca = "/run/secrets/bmc/ca.pem"
+bmc_insecure_tls = false
+```
+
+`root_ca` adds trust for the provider server; omit it when the server CA is already trusted by the system. Configure `client_cert` and `client_key` together for mTLS, which the collector requires off loopback. Provider TLS fields are rejected for Unix sockets and plain HTTP. All provider TLS files are loaded at startup; restart health after rotation. These settings do not inherit NICo API or SPIFFE paths. BMC trust is separate: `bmc_ca` and `bmc_insecure_tls` never change verification of the provider server.
 
 Discovery is a complete snapshot, including an empty population. Failed responses preserve clients without renewing their local deadline, which is four discovery intervals (20 minutes with the default five-minute interval). Invalid or duplicate records are skipped with a warning; healthy records in the same snapshot remain usable. Unrecognized kinds are treated as untyped Redfish BMCs. Removal, address, label or component-kind changes retire old clients. The provider also expires stale snapshots internally. The collector supplies the same effective labels as its rendered static NICo configuration, including shared defaults and generated name, placement and `oob` labels. Already admitted operations may finish.
 
@@ -35,7 +49,7 @@ The collector owns the [API contract](https://github.com/dsx-ai-factory/fleet-in
 
 ```bash
 OOB_ENDPOINT_PROVIDER_BIN=/absolute/path/to/bmc-collector \
-  cargo test -p carbide-health --lib collector_interoperability_over_unix_socket -- --ignored
+  cargo test -p carbide-health --lib collector_interoperability -- --ignored
 ```
 
 ## Static endpoint credentials

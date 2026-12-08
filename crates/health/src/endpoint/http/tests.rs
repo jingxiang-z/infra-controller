@@ -65,17 +65,19 @@ async fn fixture() -> (
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let origin = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
     let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-    let source = HttpEndpointSource {
-        http: http_builder().no_proxy().build().unwrap(),
-        origin,
-        bmc_http: super::super::test_support::reqwest(),
-        proxy: None,
-        cache_size: 10,
-        concurrency: NonZeroUsize::MIN,
-        instrumentation: BmcInstrumentation::new(carbide_instrument::Instrumentation::noop(), None),
-        endpoints: Mutex::new(HashMap::new()),
-        endpoint_ttl: Duration::from_secs(120),
-    };
+    let source = HttpEndpointSource::new(
+        &HttpEndpointSourceConfig {
+            url: Some(origin),
+            ..Default::default()
+        },
+        Duration::from_secs(30),
+        None,
+        10,
+        NonZeroUsize::MIN,
+        BmcInstrumentation::new(carbide_instrument::Instrumentation::noop(), None),
+    )
+    .await
+    .unwrap();
     (source, state, server)
 }
 
@@ -159,13 +161,77 @@ async fn changed_address_or_metadata_retires_old_clients() {
 #[test]
 fn transport_configuration_requires_an_absolute_socket_path() {
     let mut config = HttpEndpointSourceConfig {
-        socket: "/run/fleetint/endpoints.sock".into(),
+        socket: Some("/run/fleetint/endpoints.sock".into()),
         bmc_ca: None,
         bmc_insecure_tls: false,
+        ..Default::default()
     };
     assert!(config.validate().is_ok());
     for path in ["", "relative.sock"] {
-        config.socket = path.into();
+        config.socket = Some(path.into());
+        assert!(config.validate().is_err());
+    }
+}
+
+#[test]
+fn provider_urls_and_tls_options_are_validated_independently_of_bmc_trust() {
+    for url in [
+        "http://127.0.0.1:9412",
+        "http://[::1]:9412",
+        "https://provider.example:9412",
+    ] {
+        let config = HttpEndpointSourceConfig {
+            url: Some(url.parse().unwrap()),
+            ..Default::default()
+        };
+        assert!(config.validate().is_ok());
+    }
+    for url in [
+        "http://192.0.2.1:9412",
+        "http://0.0.0.0:9412",
+        "http://[::]:9412",
+        "http://localhost:9412",
+        "https://user:password@provider.example",
+        "https://provider.example/path",
+        "https://provider.example/?a=b",
+        "https://provider.example/#fragment",
+        "ftp://provider.example",
+    ] {
+        let config = HttpEndpointSourceConfig {
+            url: Some(url.parse().unwrap()),
+            bmc_insecure_tls: true,
+            ..Default::default()
+        };
+        assert!(config.validate().is_err(), "{url}");
+    }
+    for config in [
+        HttpEndpointSourceConfig::default(),
+        HttpEndpointSourceConfig {
+            socket: Some("/tmp/a.sock".into()),
+            url: Some("http://127.0.0.1:9412".parse().unwrap()),
+            ..Default::default()
+        },
+        HttpEndpointSourceConfig {
+            socket: Some("/tmp/a.sock".into()),
+            root_ca: Some("ca.pem".into()),
+            ..Default::default()
+        },
+        HttpEndpointSourceConfig {
+            url: Some("http://127.0.0.1:9412".parse().unwrap()),
+            root_ca: Some("ca.pem".into()),
+            ..Default::default()
+        },
+        HttpEndpointSourceConfig {
+            url: Some("https://provider.example".parse().unwrap()),
+            client_cert: Some("cert.pem".into()),
+            ..Default::default()
+        },
+        HttpEndpointSourceConfig {
+            url: Some("https://provider.example".parse().unwrap()),
+            client_key: Some("key.pem".into()),
+            ..Default::default()
+        },
+    ] {
         assert!(config.validate().is_err());
     }
 }
@@ -204,7 +270,7 @@ async fn invalid_records_do_not_hide_healthy_endpoints_and_future_kinds_are_acce
 #[tokio::test]
 async fn lease_duration_covers_the_default_discovery_interval() {
     let config = HttpEndpointSourceConfig {
-        socket: "/tmp/health-test.sock".into(),
+        socket: Some("/tmp/health-test.sock".into()),
         ..Default::default()
     };
     assert!(!config.bmc_insecure_tls);
@@ -229,6 +295,22 @@ async fn lease_duration_covers_the_default_discovery_interval() {
 #[tokio::test]
 #[ignore = "requires a built OOB Collector binary via OOB_ENDPOINT_PROVIDER_BIN"]
 async fn collector_interoperability_over_unix_socket() {
+    collector_interoperability("unix").await;
+}
+
+#[tokio::test]
+#[ignore = "requires a built OOB Collector binary via OOB_ENDPOINT_PROVIDER_BIN"]
+async fn collector_interoperability_over_tcp() {
+    collector_interoperability("tcp").await;
+}
+
+#[tokio::test]
+#[ignore = "requires a built OOB Collector binary via OOB_ENDPOINT_PROVIDER_BIN"]
+async fn collector_interoperability_over_mtls() {
+    collector_interoperability("mtls").await;
+}
+
+async fn collector_interoperability(transport: &str) {
     use nv_redfish::core::{Bmc, EntityTypeRef, ODataETag, ODataId};
     use rcgen::{
         BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
@@ -261,6 +343,19 @@ async fn collector_interoperability_over_unix_socket() {
             .await
             .unwrap();
     }
+    let mut client_params = CertificateParams::new(vec!["health-client".into()]).unwrap();
+    client_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
+    let client_key = KeyPair::generate().unwrap();
+    let client_cert = client_params.signed_by(&client_key, &issuer).unwrap();
+    tokio::fs::write(directory.path().join("client.pem"), client_cert.pem())
+        .await
+        .unwrap();
+    tokio::fs::write(
+        directory.path().join("client.key"),
+        client_key.serialize_pem(),
+    )
+    .await
+    .unwrap();
     let creates = Arc::new(AtomicUsize::new(0));
     let reject = Arc::new(AtomicUsize::new(0));
     let create_count = creates.clone();
@@ -328,15 +423,44 @@ async fn collector_interoperability_over_unix_socket() {
     command
         .current_dir(directory.path())
         .kill_on_drop(true)
-        .args([
-            "run",
-            "--config",
-            "config.toml",
+        .args(["run", "--config", "config.toml"]);
+    let mut config = HttpEndpointSourceConfig {
+        bmc_ca: Some(directory.path().join("ca.pem")),
+        ..Default::default()
+    };
+    if transport == "unix" {
+        command
+            .args(["--server-mode", "unix", "--server-socket"])
+            .arg(&socket);
+        config.socket = Some(socket);
+    } else {
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        command.args([
             "--server-mode",
-            "unix",
-            "--server-socket",
-        ])
-        .arg(&socket)
+            "tcp",
+            "--server-address",
+            &format!("127.0.0.1:{port}"),
+        ]);
+        let scheme = if transport == "mtls" { "https" } else { "http" };
+        config.url = Some(format!("{scheme}://127.0.0.1:{port}").parse().unwrap());
+        if transport == "mtls" {
+            command
+                .arg("--server-tls-cert")
+                .arg(directory.path().join("server.pem"))
+                .arg("--server-tls-key")
+                .arg(directory.path().join("server.key"))
+                .arg("--server-client-ca")
+                .arg(directory.path().join("ca.pem"));
+            config.root_ca = Some(directory.path().join("ca.pem"));
+            config.client_cert = Some(directory.path().join("client.pem"));
+            config.client_key = Some(directory.path().join("client.key"));
+        }
+    }
+    command
         .args([
             "--insecure-tls",
             "--backend-url",
@@ -347,14 +471,9 @@ async fn collector_interoperability_over_unix_socket() {
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped());
     let mut process = command.spawn().unwrap();
-    let config = HttpEndpointSourceConfig {
-        socket,
-        bmc_ca: Some(directory.path().join("ca.pem")),
-        bmc_insecure_tls: false,
-    };
     let mut health = crate::config::Config::default();
     health.endpoint_sources.carbide_api = crate::config::Configurable::Disabled;
-    health.endpoint_sources.http = crate::config::Configurable::Enabled(config);
+    health.endpoint_sources.http = crate::config::Configurable::Enabled(config.clone());
     health.cache_size = 0;
     let wiring =
         crate::build_endpoint_wiring(&health, None, carbide_instrument::Instrumentation::noop())
@@ -374,6 +493,32 @@ async fn collector_interoperability_over_unix_socket() {
     .await
     .expect("collector should become ready");
     assert_eq!(endpoints.len(), 1);
+    if transport == "mtls" {
+        for missing in ["ca", "identity"] {
+            let mut invalid = config.clone();
+            invalid.bmc_insecure_tls = true;
+            if missing == "ca" {
+                invalid.root_ca = None;
+            } else {
+                invalid.client_cert = None;
+                invalid.client_key = None;
+            }
+            let source = HttpEndpointSource::new(
+                &invalid,
+                Duration::from_secs(30),
+                None,
+                10,
+                NonZeroUsize::MIN,
+                BmcInstrumentation::new(carbide_instrument::Instrumentation::noop(), None),
+            )
+            .await
+            .unwrap();
+            assert!(
+                source.fetch_bmc_hosts().await.is_err(),
+                "provider TLS rejects missing {missing} independently of BMC trust"
+            );
+        }
+    }
     for (key, value) in [
         ("machine_name", "node-1"),
         ("compute_zone", "zone-1"),
