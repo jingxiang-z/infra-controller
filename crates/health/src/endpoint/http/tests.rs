@@ -267,15 +267,7 @@ async fn collector_interoperability_over_unix_socket() {
     let rejected = reject.clone();
     let hardware = Router::new()
         .route("/redfish/v1/", get(|| async { Json(json!({"SessionService":{"@odata.id":"/redfish/v1/SessionService"}})) }))
-        .route("/redfish/v1/SessionService", get({ let rejected = rejected.clone(); move |headers: axum::http::HeaderMap| {
-            let rejected = rejected.clone();
-            async move {
-                if rejected.load(Ordering::SeqCst) == 1 && headers.get("X-Auth-Token").and_then(|h| h.to_str().ok()) == Some("token-1") {
-                    return Err(StatusCode::UNAUTHORIZED);
-                }
-                Ok(Json(json!({"SessionTimeout":180,"Sessions":{"@odata.id":"/redfish/v1/SessionService/Sessions"}})))
-            }
-        }}))
+        .route("/redfish/v1/SessionService", get(|| async { Json(json!({"SessionTimeout":180,"Sessions":{"@odata.id":"/redfish/v1/SessionService/Sessions"}})) }))
         .route("/redfish/v1/SessionService/Sessions", post(move |Json(body): Json<Value>| {
             let count = create_count.clone();
             async move {
@@ -285,7 +277,15 @@ async fn collector_interoperability_over_unix_socket() {
                 (StatusCode::CREATED, [("X-Auth-Token", format!("token-{generation}")), ("Location", "/redfish/v1/SessionService/Sessions/1".to_string())])
             }
         }))
-        .route("/redfish/v1/SessionService/Sessions/1", get(|| async { Json(json!({"Id":"1"})) }).delete(|| async { StatusCode::NO_CONTENT }))
+        .route("/redfish/v1/SessionService/Sessions/1", get({ let rejected = rejected.clone(); move |headers: axum::http::HeaderMap| {
+            let rejected = rejected.clone();
+            async move {
+                if rejected.load(Ordering::SeqCst) == 1 && headers.get("X-Auth-Token").and_then(|h| h.to_str().ok()) == Some("token-1") {
+                    return Err(StatusCode::UNAUTHORIZED);
+                }
+                Ok(Json(json!({"Id":"1"})))
+            }
+        }}).delete(|| async { StatusCode::NO_CONTENT }))
         .route("/redfish/v1/Systems/1", get(move |headers: axum::http::HeaderMap| {
             let rejected = rejected.clone();
             async move {
@@ -314,7 +314,7 @@ async fn collector_interoperability_over_unix_socket() {
             .handle(bmc_handle.clone())
             .serve(hardware.into_make_service()),
     );
-    tokio::fs::write(directory.path().join("config.toml"), format!("[credentials]\nfile = 'credentials.json'\n[[targets]]\nkind = 'compute'\nip = '127.0.0.1'\nport = {bmc_port}\nmac = '{MAC}'\ncredentials_profile = 'fixture'\n")).await.unwrap();
+    tokio::fs::write(directory.path().join("config.toml"), format!("compute_zone = 'zone-1'\nnode_group = 'group-1'\nlabels = {{site = 'shared-site'}}\n[credentials]\nfile = 'credentials.json'\n[[targets]]\nkind = 'compute'\nname = 'node-1'\nip = '127.0.0.1'\nport = {bmc_port}\nmac = '{MAC}'\ncredentials_profile = 'fixture'\n")).await.unwrap();
     tokio::fs::write(
         directory.path().join("credentials.json"),
         r#"{"profiles":{"fixture":{"username":"fixture-user","password":"fixture-password"}}}"#,
@@ -374,6 +374,15 @@ async fn collector_interoperability_over_unix_socket() {
     .await
     .expect("collector should become ready");
     assert_eq!(endpoints.len(), 1);
+    for (key, value) in [
+        ("machine_name", "node-1"),
+        ("compute_zone", "zone-1"),
+        ("node_group", "group-1"),
+        ("site", "shared-site"),
+        ("oob", "true"),
+    ] {
+        assert_eq!(endpoints[0].labels[key], value);
+    }
     #[derive(Deserialize)]
     struct Entity {
         #[serde(rename = "@odata.id")]
