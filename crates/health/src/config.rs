@@ -487,30 +487,40 @@ impl StaticBmcEndpoint {
     }
 }
 
+/// Maximum number of labels on one endpoint.
+pub(crate) const MAX_ENDPOINT_LABELS: usize = 32;
+
+/// Why one endpoint label is not accepted, if it is not.
+pub(crate) fn endpoint_label_error(name: &str, value: &str) -> Option<String> {
+    let mut chars = name.chars();
+    let valid_start = chars
+        .next()
+        .is_some_and(|ch| ch.is_ascii_alphabetic() || ch == '_');
+    let valid_rest = chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_');
+    if !valid_start || !valid_rest {
+        return Some(format!("key {name:?} must match [a-zA-Z_][a-zA-Z0-9_]*"));
+    }
+    if RESERVED_ENDPOINT_LABELS.contains(&name) {
+        return Some(format!("key {name:?} is reserved"));
+    }
+    if value.len() > 1024 {
+        return Some(format!("value for {name:?} exceeds 1024 bytes"));
+    }
+    None
+}
+
 pub(crate) fn validate_endpoint_labels(
     labels: &BTreeMap<String, String>,
     context: &str,
 ) -> Result<(), String> {
-    if labels.len() > 32 {
-        return Err(format!("{context} supports at most 32 labels"));
+    if labels.len() > MAX_ENDPOINT_LABELS {
+        return Err(format!(
+            "{context} supports at most {MAX_ENDPOINT_LABELS} labels"
+        ));
     }
-
     for (name, value) in labels {
-        let mut chars = name.chars();
-        let valid_start = chars
-            .next()
-            .is_some_and(|ch| ch.is_ascii_alphabetic() || ch == '_');
-        let valid_rest = chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_');
-        if !valid_start || !valid_rest {
-            return Err(format!(
-                "{context} key {name:?} must match [a-zA-Z_][a-zA-Z0-9_]*"
-            ));
-        }
-        if RESERVED_ENDPOINT_LABELS.contains(&name.as_str()) {
-            return Err(format!("{context} key {name:?} is reserved"));
-        }
-        if value.len() > 1024 {
-            return Err(format!("{context} value for {name:?} exceeds 1024 bytes"));
+        if let Some(error) = endpoint_label_error(name, value) {
+            return Err(format!("{context} {error}"));
         }
     }
     Ok(())

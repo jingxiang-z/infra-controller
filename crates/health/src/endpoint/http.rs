@@ -46,7 +46,48 @@ struct EndpointRecord {
     port: u16,
     kind: EndpointKind,
     #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
     labels: BTreeMap<String, String>,
+}
+
+/// The `name` field becomes this label; a provider label with the same key is dropped.
+const MACHINE_NAME_LABEL: &str = "machine_name";
+
+impl EndpointRecord {
+    /// Health labels for this endpoint. Labels health does not accept are
+    /// dropped individually so the endpoint stays usable.
+    fn health_labels(&self) -> BTreeMap<String, String> {
+        let mut labels = BTreeMap::new();
+        for (name, value) in &self.labels {
+            let error = if name == MACHINE_NAME_LABEL {
+                Some(format!("key {name:?} is set from the endpoint name"))
+            } else {
+                crate::config::endpoint_label_error(name, value)
+            };
+            match error {
+                Some(error) => {
+                    tracing::warn!(endpoint_id = %self.id, %error, "dropping HTTP endpoint label");
+                }
+                None => {
+                    labels.insert(name.clone(), value.clone());
+                }
+            }
+        }
+        let name = self
+            .name
+            .as_deref()
+            .filter(|name| crate::config::endpoint_label_error(MACHINE_NAME_LABEL, name).is_none());
+        let limit = crate::config::MAX_ENDPOINT_LABELS - usize::from(name.is_some());
+        if labels.len() > limit {
+            tracing::warn!(endpoint_id = %self.id, limit, "dropping HTTP endpoint labels beyond the limit");
+            labels = labels.into_iter().take(limit).collect();
+        }
+        if let Some(name) = name {
+            labels.insert(MACHINE_NAME_LABEL.into(), name.into());
+        }
+        labels
+    }
 }
 
 #[derive(Clone, Copy, Deserialize, PartialEq, Eq)]
@@ -189,8 +230,7 @@ impl HttpEndpointSource {
                 tracing::warn!("skipping HTTP endpoint with invalid BMC MAC");
                 continue;
             };
-            if crate::config::validate_endpoint_labels(&record.labels, "endpoint labels").is_err()
-                || record.id.is_empty()
+            if record.id.is_empty()
                 || record.id.len() > 128
                 || !record
                     .id
@@ -243,7 +283,7 @@ impl HttpEndpointSource {
                             addr,
                             metadata,
                             rack_id: None,
-                            labels: record.labels.clone(),
+                            labels: record.health_labels(),
                             bmc: Arc::new(bmc),
                         }),
                         lease,

@@ -33,7 +33,7 @@ async fn fixture() -> (
     let state = Arc::new(Fixture {
         snapshot: StdMutex::new(json!({
             "endpoints": [{"id": MAC, "mac": MAC, "ip": "192.0.2.1", "port": 443,
-                "kind": "compute", "labels": {"machine_name": "node-1"}}],
+                "kind": "compute", "name": "node-1", "labels": {"site": "site-1"}}],
         })),
         requests: AtomicUsize::new(0),
         replacements: AtomicUsize::new(0),
@@ -153,7 +153,7 @@ async fn bad_snapshots_preserve_previous_lease_without_extending_it() {
 async fn changed_address_or_metadata_retires_old_clients() {
     let (source, state, server) = fixture().await;
     let endpoints = source.fetch_bmc_hosts().await.unwrap();
-    state.snapshot.lock().unwrap()["endpoints"][0]["labels"]["machine_name"] = json!("renamed");
+    state.snapshot.lock().unwrap()["endpoints"][0]["name"] = json!("renamed");
     let changed = source.fetch_bmc_hosts().await.unwrap();
     assert!(!Arc::ptr_eq(&endpoints[0], &changed[0]));
     assert!(endpoints[0].bmc.ensure_credentials().await.is_err());
@@ -192,8 +192,6 @@ fn bmc_tls_defaults_to_skipping_verification_and_supports_explicit_verification(
 async fn invalid_records_do_not_hide_healthy_endpoints_and_future_kinds_are_accepted() {
     let (source, state, server) = fixture().await;
     let original = state.snapshot.lock().unwrap()["endpoints"][0].clone();
-    let mut invalid_label = original.clone();
-    invalid_label["labels"] = json!({"rack-id": "bad"});
     let mut invalid_mac = original.clone();
     invalid_mac["mac"] = json!("bad");
     let mut invalid_port = original.clone();
@@ -204,19 +202,55 @@ async fn invalid_records_do_not_hide_healthy_endpoints_and_future_kinds_are_acce
     duplicate_address["id"] = json!("other");
     duplicate_address["mac"] = json!("00:11:22:33:44:66");
     *state.snapshot.lock().unwrap() = json!({"endpoints": [
-        invalid_label, invalid_mac, invalid_port, invalid_id, {"id":"malformed"},
+        invalid_mac, invalid_port, invalid_id, {"id":"malformed"},
         original.clone(), original, duplicate_address
     ]});
     let endpoints = source.fetch_bmc_hosts().await.unwrap();
     assert_eq!(endpoints.len(), 1);
     assert!(endpoints[0].bmc.ensure_credentials().await.is_ok());
-    let mut future = state.snapshot.lock().unwrap()["endpoints"][5].clone();
+    let mut future = state.snapshot.lock().unwrap()["endpoints"][4].clone();
     future["kind"] = json!("future_device");
     *state.snapshot.lock().unwrap() = json!({"endpoints": [future]});
     let endpoints = source.fetch_bmc_hosts().await.unwrap();
     assert_eq!(endpoints.len(), 1);
     assert!(endpoints[0].metadata.is_none());
     server.abort();
+}
+
+#[test]
+fn unaccepted_labels_are_dropped_without_dropping_the_endpoint() {
+    let record = |name: Option<&str>, labels: Value| -> EndpointRecord {
+        serde_json::from_value(json!({
+            "id": MAC, "mac": MAC, "ip": "192.0.2.1", "port": 443, "kind": "compute",
+            "name": name, "labels": labels,
+        }))
+        .unwrap()
+    };
+    let long = "x".repeat(1025);
+    let labels = record(
+        Some("node-1"),
+        json!({"site": "site-1", "rack-id": "bad-key", "rack_id": "reserved",
+            "machine_name": "provider-value", "note": long}),
+    )
+    .health_labels();
+    assert_eq!(
+        labels,
+        BTreeMap::from([
+            ("machine_name".into(), "node-1".into()),
+            ("site".into(), "site-1".into()),
+        ])
+    );
+    let unnamed = record(None, json!({"machine_name": "provider-value"})).health_labels();
+    assert!(
+        unnamed.is_empty(),
+        "machine_name comes only from the name field"
+    );
+    let many: serde_json::Map<String, Value> = (0..40)
+        .map(|index| (format!("label_{index:02}"), json!("value")))
+        .collect();
+    let limited = record(Some("node-1"), Value::Object(many)).health_labels();
+    assert_eq!(limited.len(), crate::config::MAX_ENDPOINT_LABELS);
+    assert_eq!(limited["machine_name"], "node-1");
 }
 
 #[tokio::test]
@@ -394,10 +428,10 @@ async fn collector_interoperability_over_unix_socket() {
         ("compute_zone", "zone-1"),
         ("node_group", "group-1"),
         ("site", "shared-site"),
-        ("oob", "true"),
     ] {
         assert_eq!(endpoints[0].labels[key], value);
     }
+    assert!(!endpoints[0].labels.contains_key("name"));
     #[derive(Deserialize)]
     struct Entity {
         #[serde(rename = "@odata.id")]
