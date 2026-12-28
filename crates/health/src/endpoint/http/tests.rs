@@ -32,8 +32,8 @@ async fn fixture() -> (
     let socket = directory.path().join("endpoints.sock");
     let state = Arc::new(Fixture {
         snapshot: StdMutex::new(json!({
-            "endpoints": [{"id": MAC, "mac": MAC, "ip": "192.0.2.1", "port": 443,
-                "kind": "compute", "name": "node-1", "labels": {"site": "site-1"}}],
+            "targets": [{"id": MAC, "bmc": {"mac": MAC, "ip": "192.0.2.1", "port": 443},
+                "kind": "compute", "name": "node-1", "compute_zone": "zone-1", "labels": {"site": "site-1", "compute_zone": "ignored"}}],
         })),
         requests: AtomicUsize::new(0),
         replacements: AtomicUsize::new(0),
@@ -42,7 +42,7 @@ async fn fixture() -> (
     });
     let router = Router::new()
         .route(
-            "/v1/endpoints",
+            "/v1/targets",
             get(|State(state): State<Arc<Fixture>>| async move {
                 if state.fail.load(Ordering::SeqCst) != 0 {
                     return Err(StatusCode::SERVICE_UNAVAILABLE);
@@ -51,9 +51,13 @@ async fn fixture() -> (
             }),
         )
         .route(
-            "/v1/endpoints/{id}/token",
+            "/v1/targets/{id}/bmc/token",
             post(
                 |State(state): State<Arc<Fixture>>, Json(body): Json<Value>| async move {
+                    assert_eq!(
+                        body["expected_bmc"],
+                        json!({"ip":"192.0.2.1","port":443,"mac":MAC})
+                    );
                     state.requests.fetch_add(1, Ordering::SeqCst);
                     if state.fail.load(Ordering::SeqCst) != 0 {
                         return Err(StatusCode::BAD_GATEWAY);
@@ -93,6 +97,7 @@ async fn discovery_reuses_clients_and_successfully_empty_snapshot_retires_them()
         Some(EndpointMetadata::Machine(_))
     ));
     assert_eq!(endpoints[0].labels["machine_name"], "node-1");
+    assert_eq!(endpoints[0].labels["compute_zone"], "zone-1");
     assert_eq!(
         state.requests.load(Ordering::SeqCst),
         0,
@@ -115,7 +120,7 @@ async fn discovery_reuses_clients_and_successfully_empty_snapshot_retires_them()
         .await
         .unwrap();
     assert_eq!(state.replacements.load(Ordering::SeqCst), 1);
-    state.snapshot.lock().unwrap()["endpoints"] = json!([]);
+    state.snapshot.lock().unwrap()["targets"] = json!([]);
     assert!(source.fetch_bmc_hosts().await.unwrap().is_empty());
     assert!(
         endpoints[0].bmc.ensure_credentials().await.is_err(),
@@ -153,11 +158,18 @@ async fn bad_snapshots_preserve_previous_lease_without_extending_it() {
 async fn changed_address_or_metadata_retires_old_clients() {
     let (source, state, server) = fixture().await;
     let endpoints = source.fetch_bmc_hosts().await.unwrap();
-    state.snapshot.lock().unwrap()["endpoints"][0]["name"] = json!("renamed");
+    state.snapshot.lock().unwrap()["targets"][0]["labels"]["bad-key"] = json!("ignored");
+    let unchanged = source.fetch_bmc_hosts().await.unwrap();
+    assert!(Arc::ptr_eq(&endpoints[0], &unchanged[0]));
+    state.snapshot.lock().unwrap()["targets"][0]["name"] = json!("renamed");
     let changed = source.fetch_bmc_hosts().await.unwrap();
     assert!(!Arc::ptr_eq(&endpoints[0], &changed[0]));
     assert!(endpoints[0].bmc.ensure_credentials().await.is_err());
     assert!(changed[0].bmc.ensure_credentials().await.is_ok());
+    state.snapshot.lock().unwrap()["targets"][0]["bmc"]["port"] = json!(8443);
+    let moved = source.fetch_bmc_hosts().await.unwrap();
+    assert_eq!(moved[0].addr.port, Some(8443));
+    assert!(!Arc::ptr_eq(&changed[0], &moved[0]));
     server.abort();
 }
 
@@ -191,26 +203,26 @@ fn bmc_tls_defaults_to_skipping_verification_and_supports_explicit_verification(
 #[tokio::test]
 async fn invalid_records_do_not_hide_healthy_endpoints_and_future_kinds_are_accepted() {
     let (source, state, server) = fixture().await;
-    let original = state.snapshot.lock().unwrap()["endpoints"][0].clone();
+    let original = state.snapshot.lock().unwrap()["targets"][0].clone();
     let mut invalid_mac = original.clone();
-    invalid_mac["mac"] = json!("bad");
+    invalid_mac["bmc"]["mac"] = json!("bad");
     let mut invalid_port = original.clone();
-    invalid_port["port"] = json!(0);
+    invalid_port["bmc"]["port"] = json!(0);
     let mut invalid_id = original.clone();
     invalid_id["id"] = json!("../bad");
     let mut duplicate_address = original.clone();
     duplicate_address["id"] = json!("other");
-    duplicate_address["mac"] = json!("00:11:22:33:44:66");
-    *state.snapshot.lock().unwrap() = json!({"endpoints": [
+    duplicate_address["bmc"]["mac"] = json!("00:11:22:33:44:66");
+    *state.snapshot.lock().unwrap() = json!({"targets": [
         invalid_mac, invalid_port, invalid_id, {"id":"malformed"},
         original.clone(), original, duplicate_address
     ]});
     let endpoints = source.fetch_bmc_hosts().await.unwrap();
     assert_eq!(endpoints.len(), 1);
     assert!(endpoints[0].bmc.ensure_credentials().await.is_ok());
-    let mut future = state.snapshot.lock().unwrap()["endpoints"][4].clone();
+    let mut future = state.snapshot.lock().unwrap()["targets"][4].clone();
     future["kind"] = json!("future_device");
-    *state.snapshot.lock().unwrap() = json!({"endpoints": [future]});
+    *state.snapshot.lock().unwrap() = json!({"targets": [future]});
     let endpoints = source.fetch_bmc_hosts().await.unwrap();
     assert_eq!(endpoints.len(), 1);
     assert!(endpoints[0].metadata.is_none());
@@ -219,9 +231,9 @@ async fn invalid_records_do_not_hide_healthy_endpoints_and_future_kinds_are_acce
 
 #[test]
 fn unaccepted_labels_are_dropped_without_dropping_the_endpoint() {
-    let record = |name: Option<&str>, labels: Value| -> EndpointRecord {
+    let record = |name: Option<&str>, labels: Value| -> TargetRecord {
         serde_json::from_value(json!({
-            "id": MAC, "mac": MAC, "ip": "192.0.2.1", "port": 443, "kind": "compute",
+            "id": MAC, "bmc": {"mac": MAC, "ip": "192.0.2.1", "port": 443}, "kind": "compute",
             "name": name, "labels": labels,
         }))
         .unwrap()

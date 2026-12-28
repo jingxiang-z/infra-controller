@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-//! Generic v1 endpoint discovery. Wire records deliberately contain neither
+//! Target discovery over the collector Unix socket. Wire records deliberately contain neither
 //! NICo protobufs nor account credentials. Session grants remain memory-only.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use mac_address::MacAddress;
 use nv_redfish::bmc_http::reqwest::Client as BmcHttpClient;
 use reqwest::{Client, Response};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 use url::Url;
 
@@ -35,16 +35,23 @@ fn error(message: &str) -> HealthError {
 
 #[derive(Deserialize)]
 struct Snapshot {
-    endpoints: Vec<serde_json::Value>,
+    targets: Vec<serde_json::Value>,
 }
 
-#[derive(Clone, Deserialize, PartialEq, Eq)]
-struct EndpointRecord {
-    id: String,
+#[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
+struct BmcConnection {
     mac: String,
     ip: IpAddr,
     port: u16,
-    kind: EndpointKind,
+}
+
+#[derive(Clone, Deserialize, PartialEq, Eq)]
+struct TargetRecord {
+    id: String,
+    bmc: BmcConnection,
+    compute_zone: Option<String>,
+    node_group: Option<String>,
+    kind: TargetKind,
     #[serde(default)]
     name: Option<String>,
     #[serde(default)]
@@ -54,7 +61,7 @@ struct EndpointRecord {
 /// The `name` field becomes this label; a provider label with the same key is dropped.
 const MACHINE_NAME_LABEL: &str = "machine_name";
 
-impl EndpointRecord {
+impl TargetRecord {
     /// Health labels for this endpoint. Labels health does not accept are
     /// dropped individually so the endpoint stays usable.
     fn health_labels(&self) -> BTreeMap<String, String> {
@@ -72,6 +79,16 @@ impl EndpointRecord {
                 None => {
                     labels.insert(name.clone(), value.clone());
                 }
+            }
+        }
+        for (key, value) in [
+            ("compute_zone", &self.compute_zone),
+            ("node_group", &self.node_group),
+        ] {
+            if let Some(value) = value
+                && crate::config::endpoint_label_error(key, value).is_none()
+            {
+                labels.insert(key.into(), value.clone());
             }
         }
         let name = self
@@ -92,7 +109,7 @@ impl EndpointRecord {
 
 #[derive(Clone, Copy, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
-enum EndpointKind {
+enum TargetKind {
     Compute,
     Nvswitch,
     PowerShelf,
@@ -100,7 +117,7 @@ enum EndpointKind {
     Unknown,
 }
 
-impl EndpointKind {
+impl TargetKind {
     fn metadata(self) -> Option<EndpointMetadata> {
         match self {
             Self::Compute => Some(EndpointMetadata::Machine(MachineData {
@@ -135,7 +152,8 @@ impl EndpointKind {
 }
 
 struct CachedEndpoint {
-    record: EndpointRecord,
+    connection: BmcConnection,
+    kind: TargetKind,
     endpoint: Arc<BmcEndpoint>,
     lease: Arc<StdMutex<Instant>>,
 }
@@ -209,7 +227,7 @@ impl HttpEndpointSource {
             .http
             .get(
                 self.origin
-                    .join("v1/endpoints")
+                    .join("v1/targets")
                     .map_err(|_| error("invalid discovery URL"))?,
             )
             .send()
@@ -221,78 +239,84 @@ impl HttpEndpointSource {
         let mut macs = HashSet::new();
         let mut addresses = HashSet::new();
         let mut next = HashMap::new();
-        for value in snapshot.endpoints {
-            let Ok(record) = serde_json::from_value::<EndpointRecord>(value) else {
+        for value in snapshot.targets {
+            let Ok(record) = serde_json::from_value::<TargetRecord>(value) else {
                 tracing::warn!("skipping malformed HTTP endpoint record");
                 continue;
             };
-            let Ok(mac) = record.mac.parse::<MacAddress>() else {
+            let Ok(mac) = record.bmc.mac.parse::<MacAddress>() else {
                 tracing::warn!("skipping HTTP endpoint with invalid BMC MAC");
                 continue;
             };
-            if record.id.is_empty()
+            if matches!(record.id.as_str(), "" | "." | "..")
                 || record.id.len() > 128
                 || !record
                     .id
                     .bytes()
                     .all(|c| c.is_ascii_alphanumeric() || b"-_.:".contains(&c))
-                || record.port == 0
-                || record.ip.is_unspecified()
+                || record.bmc.port == 0
+                || record.bmc.ip.is_unspecified()
                 || ids.contains(&record.id)
                 || macs.contains(&mac)
-                || addresses.contains(&(record.ip, record.port))
+                || addresses.contains(&(record.bmc.ip, record.bmc.port))
             {
                 tracing::warn!("skipping invalid or duplicate HTTP endpoint record");
                 continue;
             }
             ids.insert(record.id.clone());
             macs.insert(mac);
-            addresses.insert((record.ip, record.port));
-            let (endpoint, lease) =
-                if let Some(old) = cached.get(&record.id).filter(|old| old.record == record) {
-                    (old.endpoint.clone(), old.lease.clone())
-                } else {
-                    let lease = Arc::new(StdMutex::new(deadline));
-                    let provider = Arc::new(SessionProvider {
-                        http: self.http.clone(),
-                        url: self
-                            .origin
-                            .join(&format!("v1/endpoints/{}/token", record.id))
-                            .map_err(|_| error("invalid session URL"))?,
-                        endpoint_lease: lease.clone(),
-                        session: Mutex::new(None),
-                    });
-                    let addr = BmcAddr {
-                        ip: record.ip,
-                        port: Some(record.port),
-                        mac: Some(mac),
-                    };
-                    let metadata = record.kind.metadata();
-                    let bmc = BmcClient::new(
-                        self.bmc_http.clone(),
-                        addr.clone(),
-                        provider,
-                        self.proxy.clone(),
-                        self.cache_size,
-                        self.concurrency,
-                        self.instrumentation
-                            .for_endpoint(bmc_latency_endpoint_labels(metadata.as_ref(), None)),
-                    )?;
-                    (
-                        Arc::new(BmcEndpoint {
-                            addr,
-                            metadata,
-                            rack_id: None,
-                            labels: record.health_labels(),
-                            bmc: Arc::new(bmc),
-                        }),
-                        lease,
-                    )
+            addresses.insert((record.bmc.ip, record.bmc.port));
+            let labels = record.health_labels();
+            let (endpoint, lease) = if let Some(old) = cached.get(&record.id).filter(|old| {
+                old.connection == record.bmc
+                    && old.kind == record.kind
+                    && old.endpoint.labels == labels
+            }) {
+                (old.endpoint.clone(), old.lease.clone())
+            } else {
+                let lease = Arc::new(StdMutex::new(deadline));
+                let provider = Arc::new(SessionProvider {
+                    http: self.http.clone(),
+                    url: self
+                        .origin
+                        .join(&format!("v1/targets/{}/bmc/token", record.id))
+                        .map_err(|_| error("invalid session URL"))?,
+                    expected_bmc: record.bmc.clone(),
+                    endpoint_lease: lease.clone(),
+                    session: Mutex::new(None),
+                });
+                let addr = BmcAddr {
+                    ip: record.bmc.ip,
+                    port: Some(record.bmc.port),
+                    mac: Some(mac),
                 };
+                let metadata = record.kind.metadata();
+                let bmc = BmcClient::new(
+                    self.bmc_http.clone(),
+                    addr.clone(),
+                    provider,
+                    self.proxy.clone(),
+                    self.cache_size,
+                    self.concurrency,
+                    self.instrumentation
+                        .for_endpoint(bmc_latency_endpoint_labels(metadata.as_ref(), None)),
+                )?;
+                (
+                    Arc::new(BmcEndpoint {
+                        addr,
+                        metadata,
+                        rack_id: None,
+                        labels,
+                        bmc: Arc::new(bmc),
+                    }),
+                    lease,
+                )
+            };
             next.insert(
                 record.id.clone(),
                 CachedEndpoint {
-                    record,
+                    connection: record.bmc,
+                    kind: record.kind,
                     endpoint,
                     lease,
                 },
@@ -337,6 +361,7 @@ struct SessionGrant {
 }
 
 struct SessionProvider {
+    expected_bmc: BmcConnection,
     http: Client,
     url: Url,
     endpoint_lease: Arc<StdMutex<Instant>>,
@@ -347,11 +372,11 @@ impl SessionProvider {
     async fn fetch(&self, rejected: bool) -> Result<BmcCredentials, HealthError> {
         self.validate_endpoint()?;
         let mut session = self.session.lock().await;
-        let body = if rejected {
-            serde_json::json!({"rejected_token": session.as_deref()})
-        } else {
-            serde_json::json!({})
-        };
+        self.validate_endpoint()?;
+        let mut body = serde_json::json!({"expected_bmc": self.expected_bmc});
+        if rejected {
+            body["rejected_token"] = serde_json::json!(session.as_deref());
+        }
         let response = self
             .http
             .post(self.url.clone())
