@@ -9,9 +9,9 @@ enables tracing and Prometheus output, and disables NICo API discovery and all
 health-report sinks. No NICo API server, database, or Kubernetes cluster is
 needed for this workflow.
 
-## HTTP endpoint provider
+## HTTP target provider
 
-To discover Redfish BMCs without NICo Core, point health at the collector's Unix socket. It reads `GET /v1/targets` and obtains shared Redfish tokens from `POST /v1/targets/{id}/bmc/token`. Enable serving in the collector with `run --server-mode unix --server-socket /run/fleetint/endpoints.sock`.
+To discover Redfish BMCs without NICo Core, point health at the collector's Unix socket. It reads `GET /v1/targets` and obtains shared Redfish tokens from `POST /v1/targets/{id}/bmc/token`. Enable serving with `bmc-collector run --server-mode unix`. The collector listens on `/run/fleetint/targets.sock` by default. If you set `--server-socket`, use the same path for `endpoint_sources.http.socket`.
 
 ```toml
 endpoint_discovery_interval = "30s"
@@ -20,7 +20,7 @@ endpoint_discovery_interval = "30s"
 enabled = false
 
 [endpoint_sources.http]
-socket = "/run/fleetint/endpoints.sock"
+socket = "/run/fleetint/targets.sock"
 bmc_insecure_tls = true # Default; set false to verify BMC certificates.
 # bmc_ca = "/run/secrets/bmc/ca.pem" # Additional trust anchors when verification is enabled.
 ```
@@ -36,7 +36,7 @@ Token requests include the discovered `bmc` object as `expected_bmc`. If the con
 The collector owns the [API contract](https://github.com/dsx-ai-factory/fleet-intelligence-oob-collector/blob/main/crates/target-provider/openapi.yaml). For a local HTTPS fixture test using both real implementations:
 
 ```bash
-OOB_ENDPOINT_PROVIDER_BIN=/absolute/path/to/bmc-collector \
+OOB_TARGET_PROVIDER_BIN=/absolute/path/to/bmc-collector \
   cargo test -p carbide-health --lib collector_interoperability -- --ignored
 ```
 

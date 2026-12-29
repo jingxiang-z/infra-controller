@@ -181,7 +181,7 @@ pub struct AttributesConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct EndpointSourcesConfig {
-    /// Generic HTTP endpoint and Redfish session provider.
+    /// HTTP target discovery and shared Redfish sessions.
     pub http: Configurable<HttpEndpointSourceConfig>,
     /// NICo API endpoint discovery settings.
     #[serde(rename = "nico_api", alias = "carbide_api")]
@@ -222,7 +222,7 @@ impl Default for EndpointSourcesConfig {
     }
 }
 
-/// Endpoint discovery and shared BMC sessions from a local provider over a
+/// Target discovery and shared BMC sessions from a local provider over a
 /// Unix socket. Requests have a 25-second deadline.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]

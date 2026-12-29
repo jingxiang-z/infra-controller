@@ -30,7 +30,7 @@ use crate::config::HttpEndpointSourceConfig;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(25);
 
 fn error(message: &str) -> HealthError {
-    HealthError::GenericError(format!("HTTP endpoint provider: {message}"))
+    HealthError::GenericError(format!("HTTP target provider: {message}"))
 }
 
 #[derive(Deserialize)]
@@ -68,13 +68,13 @@ impl TargetRecord {
         let mut labels = BTreeMap::new();
         for (name, value) in &self.labels {
             let error = if name == MACHINE_NAME_LABEL {
-                Some(format!("key {name:?} is set from the endpoint name"))
+                Some(format!("key {name:?} is set from the target name"))
             } else {
                 crate::config::endpoint_label_error(name, value)
             };
             match error {
                 Some(error) => {
-                    tracing::warn!(endpoint_id = %self.id, %error, "dropping HTTP endpoint label");
+                    tracing::warn!(target_id = %self.id, %error, "dropping HTTP target label");
                 }
                 None => {
                     labels.insert(name.clone(), value.clone());
@@ -97,7 +97,7 @@ impl TargetRecord {
             .filter(|name| crate::config::endpoint_label_error(MACHINE_NAME_LABEL, name).is_none());
         let limit = crate::config::MAX_ENDPOINT_LABELS - usize::from(name.is_some());
         if labels.len() > limit {
-            tracing::warn!(endpoint_id = %self.id, limit, "dropping HTTP endpoint labels beyond the limit");
+            tracing::warn!(target_id = %self.id, limit, "dropping HTTP target labels beyond the limit");
             labels = labels.into_iter().take(limit).collect();
         }
         if let Some(name) = name {
@@ -241,11 +241,11 @@ impl HttpEndpointSource {
         let mut next = HashMap::new();
         for value in snapshot.targets {
             let Ok(record) = serde_json::from_value::<TargetRecord>(value) else {
-                tracing::warn!("skipping malformed HTTP endpoint record");
+                tracing::warn!("skipping malformed HTTP target record");
                 continue;
             };
             let Ok(mac) = record.bmc.mac.parse::<MacAddress>() else {
-                tracing::warn!("skipping HTTP endpoint with invalid BMC MAC");
+                tracing::warn!("skipping HTTP target with invalid BMC MAC");
                 continue;
             };
             if matches!(record.id.as_str(), "" | "." | "..")
@@ -260,7 +260,7 @@ impl HttpEndpointSource {
                 || macs.contains(&mac)
                 || addresses.contains(&(record.bmc.ip, record.bmc.port))
             {
-                tracing::warn!("skipping invalid or duplicate HTTP endpoint record");
+                tracing::warn!("skipping invalid or duplicate HTTP target record");
                 continue;
             }
             ids.insert(record.id.clone());

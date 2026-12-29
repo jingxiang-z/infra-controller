@@ -29,7 +29,7 @@ async fn fixture() -> (
     tokio::task::JoinHandle<()>,
 ) {
     let directory = tempfile::tempdir().unwrap();
-    let socket = directory.path().join("endpoints.sock");
+    let socket = directory.path().join("targets.sock");
     let state = Arc::new(Fixture {
         snapshot: StdMutex::new(json!({
             "targets": [{"id": MAC, "bmc": {"mac": MAC, "ip": "192.0.2.1", "port": 443},
@@ -176,7 +176,7 @@ async fn changed_address_or_metadata_retires_old_clients() {
 #[test]
 fn transport_configuration_requires_an_absolute_socket_path() {
     let mut config = HttpEndpointSourceConfig {
-        socket: "/run/fleetint/endpoints.sock".into(),
+        socket: "/run/fleetint/targets.sock".into(),
         bmc_ca: None,
         bmc_insecure_tls: false,
     };
@@ -287,11 +287,11 @@ async fn lease_duration_covers_the_default_discovery_interval() {
     assert_eq!(source.endpoint_ttl, Duration::from_secs(1200));
 }
 
-/// Run with OOB_ENDPOINT_PROVIDER_BIN pointing to the collector's bmc-collector
+/// Run with OOB_TARGET_PROVIDER_BIN pointing to the collector's bmc-collector
 /// executable. This proves the two real implementations agree over the shared Unix socket,
 /// including device-session creation and NICo's rejected-token recovery.
 #[tokio::test]
-#[ignore = "requires a built OOB Collector binary via OOB_ENDPOINT_PROVIDER_BIN"]
+#[ignore = "requires a built OOB Collector binary via OOB_TARGET_PROVIDER_BIN"]
 async fn collector_interoperability_over_unix_socket() {
     use nv_redfish::core::{Bmc, EntityTypeRef, ODataETag, ODataId};
     use rcgen::{
@@ -299,8 +299,7 @@ async fn collector_interoperability_over_unix_socket() {
         KeyUsagePurpose,
     };
 
-    let binary =
-        std::env::var_os("OOB_ENDPOINT_PROVIDER_BIN").expect("set OOB_ENDPOINT_PROVIDER_BIN");
+    let binary = std::env::var_os("OOB_TARGET_PROVIDER_BIN").expect("set OOB_TARGET_PROVIDER_BIN");
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let directory = tempfile::tempdir().unwrap();
     let mut ca = CertificateParams::new(Vec::<String>::new()).unwrap();
@@ -385,7 +384,7 @@ async fn collector_interoperability_over_unix_socket() {
     )
     .await
     .unwrap();
-    let socket = directory.path().join("endpoints.sock");
+    let socket = directory.path().join("targets.sock");
     // Hold enrollment pending: the API must serve independently of collection.
     let backend = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mut command = tokio::process::Command::new(binary);
