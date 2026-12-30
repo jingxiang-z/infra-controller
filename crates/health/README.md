@@ -9,6 +9,37 @@ enables tracing and Prometheus output, and disables NICo API discovery and all
 health-report sinks. No NICo API server, database, or Kubernetes cluster is
 needed for this workflow.
 
+## HTTP target provider
+
+To discover Redfish BMCs without NICo Core, point health at the collector's Unix socket. It reads `GET /v1/targets` and obtains shared Redfish tokens from `POST /v1/targets/{id}/bmc/token`. Enable serving with `bmc-collector run --server-mode unix`. The collector listens on `/run/fleetint/targets.sock` by default. If you set `--server-socket`, use the same path for `endpoint_sources.http.socket`.
+
+```toml
+endpoint_discovery_interval = "30s"
+
+[endpoint_sources.nico_api]
+enabled = false
+
+[endpoint_sources.http]
+socket = "/run/fleetint/targets.sock"
+bmc_insecure_tls = true # Default; set false to verify BMC certificates.
+# bmc_ca = "/run/secrets/bmc/ca.pem" # Additional trust anchors when verification is enabled.
+```
+
+The socket has mode `0660`; run both processes with the required group access. Provider requests bypass proxies and never follow redirects. BMC certificate verification is skipped by default, matching the other BMC sources. Set `bmc_insecure_tls = false` to verify BMC certificates, and supply `bmc_ca` when their CA is not in the system trust store. Configure metrics/log collectors and OTLP sinks as usual. This source covers compute, NVSwitch BMCs, power shelves and untyped Redfish BMCs; switch host/NVOS authentication and NMX-C enrichment are outside this contract.
+
+Health reads the nested `bmc` connection of each entry in `targets`. The target ID selects the session, and the BMC MAC identifies the Redfish interface. The target’s `compute_zone` and `node_group` override matching labels.
+
+Discovery is a complete snapshot, including an empty population. Failed responses preserve clients without renewing their local deadline, which is four discovery intervals (20 minutes with the default five-minute interval). Invalid or duplicate records are skipped with a warning; healthy records in the same snapshot remain usable. Unrecognized kinds are treated as untyped Redfish BMCs. Removal, address, label or component-kind changes retire old clients. The collector serves its last published snapshot across discovery failures. A successful poll renews the local lease even if the collector has not completed another discovery cycle. During startup or shutdown, a `503` preserves the current population without renewing its lease. Health builds each endpoint's labels from the provider's `labels` and sets `machine_name` from its `name` field. It drops, with a warning, each label it does not accept: keys outside `[a-zA-Z_][a-zA-Z0-9_]*`, reserved keys, a provider-supplied `machine_name`, values over 1024 bytes, and labels beyond the 32-label limit. The endpoint itself stays usable. Already admitted operations may finish.
+
+Token requests include the discovered `bmc` object as `expected_bmc`. If the connection has changed, the collector returns `409` and the client must rediscover the target. Successful requests receive `{"type":"session","token":"..."}`. A BMC `403` retries with the current shared token. After a BMC `401`, health includes `rejected_token` with the token it used to share one replacement. Tokens have no expiry or periodic renewal; the existing BMC authentication cooldown and write retry rules still apply. Provider requests have a 25-second total timeout and five-second connect timeout. Tokens and response bodies are excluded from provider errors.
+
+The collector owns the [API contract](https://github.com/dsx-ai-factory/fleet-intelligence-oob-collector/blob/main/crates/target-provider/openapi.yaml). For a local HTTPS fixture test using both real implementations:
+
+```bash
+OOB_TARGET_PROVIDER_BIN=/absolute/path/to/bmc-collector \
+  cargo test -p carbide-health --lib collector_interoperability -- --ignored
+```
+
 ## Static endpoint credentials
 
 Static endpoints require one shared JSON credentials file for both

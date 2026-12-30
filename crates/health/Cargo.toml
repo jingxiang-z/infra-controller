@@ -131,6 +131,7 @@ bench-hooks = []
 test-support = []
 
 [dev-dependencies]
+axum-server = { workspace = true, features = ["tls-rustls"] }
 axum = { workspace = true, features = ["http2"] }
 bmc-mock = { path = "../bmc-mock" }
 carbide-instrument = { path = "../instrument", features = ["test-support"] }

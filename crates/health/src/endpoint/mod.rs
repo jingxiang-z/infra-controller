@@ -16,10 +16,12 @@
  */
 
 mod cluster;
+mod http;
 mod model;
 mod sources;
 
 pub use cluster::ClusterEndpointSource;
+pub(crate) use http::HttpEndpointSource;
 pub(crate) use model::SwitchLogCheckpointIdentity;
 pub use model::{
     BmcAddr, BmcCredentials, BmcEndpoint, ComponentInventory, EndpointMetadata, EndpointSnapshot,

@@ -36,7 +36,9 @@ enum CollectorStopReason {
 impl std::fmt::Display for CollectorStopReason {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
-            Self::EndpointConnectionChanged => "endpoint address, rack, or machine changed",
+            Self::EndpointConnectionChanged => {
+                "endpoint address, rack, machine, labels, or component type changed"
+            }
             Self::EndpointRemoved => "endpoint removed",
             Self::MachineDomainChanged => "machine NVLink domain changed",
             Self::PowerShelfIdChanged => "PowerShelf ID changed",
@@ -727,6 +729,35 @@ mod tests {
         stop_stale_endpoint_connections(&mut ctx, &[]).await;
         stop_stale_endpoint_connections(&mut ctx, std::slice::from_ref(&duplicate)).await;
         assert!(ctx.collectors.contains(CollectorKind::Sensor, &key));
+    }
+
+    #[tokio::test]
+    async fn endpoint_labels_and_component_kind_restart_collectors() {
+        let mut ctx = context("endpoint_labels_and_kind");
+        let baseline = connection_endpoint("10.0.0.1", Some(443), "password", "rack-a");
+        stop_stale_endpoint_connections(&mut ctx, std::slice::from_ref(&baseline)).await;
+        let mut labeled = (*baseline).clone();
+        labeled
+            .labels
+            .insert("machine_name".into(), "renamed".into());
+        let mut typed = labeled.clone();
+        typed.metadata = Some(EndpointMetadata::PowerShelf(
+            crate::endpoint::PowerShelfData {
+                id: None,
+                serial: None,
+                nvlink_domain_uuid: None,
+            },
+        ));
+        for endpoint in [Arc::new(labeled), Arc::new(typed)] {
+            let key = endpoint.key();
+            ctx.collectors.insert(
+                CollectorKind::Sensor,
+                Cow::Owned(key.clone()),
+                noop_collector(),
+            );
+            stop_stale_endpoint_connections(&mut ctx, &[endpoint]).await;
+            assert!(!ctx.collectors.contains(CollectorKind::Sensor, &key));
+        }
     }
 
     #[tokio::test]

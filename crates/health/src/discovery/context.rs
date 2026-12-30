@@ -16,7 +16,7 @@
  */
 
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::IpAddr;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
@@ -99,7 +99,8 @@ impl CollectorKind {
 /// API-discovered MAC reports a new BMC address or a file inventory reassigns
 /// a BMC IP to another rack. The rack and machine are fixed in the client's
 /// BMC latency labels, so a change needs the collectors to pick up a rebuilt
-/// client. Credentials are not tracked: running clients pick up rotated
+/// client. Labels and component type also select telemetry labels and collector
+/// eligibility, so changes require a restart. Credentials are not tracked: running clients pick up rotated
 /// credentials through their refresh-on-authentication-failure path.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct EndpointConnection {
@@ -107,6 +108,8 @@ pub(super) struct EndpointConnection {
     port: Option<u16>,
     rack_id: Option<RackId>,
     machine_id: Option<MachineId>,
+    labels: BTreeMap<String, String>,
+    component_type: Option<&'static str>,
 }
 
 impl EndpointConnection {
@@ -119,6 +122,11 @@ impl EndpointConnection {
                 Some(EndpointMetadata::Machine(machine)) => machine.machine_id,
                 _ => None,
             },
+            labels: endpoint.labels.clone(),
+            component_type: endpoint
+                .metadata
+                .as_ref()
+                .map(EndpointMetadata::component_type),
         }
     }
 }

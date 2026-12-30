@@ -2381,6 +2381,7 @@ dependencies = [
  "arc-swap",
  "async-trait",
  "axum",
+ "axum-server",
  "base64",
  "bmc-mock",
  "bytes",
